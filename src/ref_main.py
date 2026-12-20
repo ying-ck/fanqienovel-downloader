@@ -1,8 +1,17 @@
 # -*- coding: utf-8 -*-
-from curl_cffi import requests as req
+try:
+    from curl_cffi import requests as req
+    _USE_CURL_CFFI = True
+except ImportError:
+    import requests as req
+    _USE_CURL_CFFI = False
 from lxml import etree
 from lxml import html
-from tkinter import Tk, filedialog
+try:
+    from tkinter import Tk, filedialog
+except ImportError:
+    Tk = None
+    filedialog = None
 from ebooklib import epub
 from tqdm import tqdm
 from bs4 import BeautifulSoup
@@ -13,10 +22,13 @@ import asyncio
 import sys
 import re
 import zipfile
-import qrcode
+try:
+    import qrcode
+except ImportError:
+    qrcode = None
 from http.server import HTTPServer, SimpleHTTPRequestHandler
-import threading
 import socket
+from urllib.parse import quote
 from flask import Flask, send_file, render_template_string, request, redirect, url_for
 from io import BytesIO
 
@@ -164,7 +176,7 @@ class ConfigChecker:
             
     def check_directories(self, config):
         try:
-            required_dirs = ['data', 'bookstore']
+            required_dirs = ['data', os.path.join('data', 'bookstore')]
             for dir_name in required_dirs:
                 dir_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), dir_name)
                 if not os.path.exists(dir_path) or not os.path.isdir(dir_path):
@@ -220,9 +232,16 @@ zj = {}
 
 def down_zj(it):
     an = {}
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.63 Safari/537.36'}
-    response = req.get('https://fanqienovel.com/page/' + str(it), headers=headers,impersonate="chrome")
+    req_headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
+    req_kwargs = {'headers': req_headers, 'timeout': 15}
+    if _USE_CURL_CFFI:
+        req_kwargs['impersonate'] = 'chrome'
+    try:
+        response = req.get('https://fanqienovel.com/page/' + str(it), **req_kwargs)
+    except Exception as e:
+        print(f"获取书籍目录失败: {e}")
+        return ['err', 0, 0]
     if response.status_code == 200:
         time.sleep(1)
         ele = etree.HTML(response.text)
@@ -232,10 +251,23 @@ def down_zj(it):
             return ['err', 0, 0]
 
         a = ele.xpath('//div[@class="chapter"]/div/a')
-        for i in range(len(a)):
-            an[a[i].text] = a[i].xpath('@href')[0].split('/')[-1]
+        title_counts = {}
+        for elem in a:
+            raw_title = (elem.text or '').strip()
+            hrefs = elem.xpath('@href')
+            if not raw_title or not hrefs:
+                continue
+            chapter_id = hrefs[0].split('/')[-1]
+            count = title_counts.get(raw_title, 0) + 1
+            title_counts[raw_title] = count
+            unique_title = raw_title if count == 1 else f"{raw_title} ({count})"
+            an[unique_title] = chapter_id
 
-        return [title_xpath_result[0], an, ele.xpath('//span[@class="info-label-yellow"]/text()')]
+        zt = ele.xpath('//span[@class="info-label-yellow"]/text()')
+        if not zt:
+            zt = ['未知']
+
+        return [title_xpath_result[0], an, zt]
     else:
         print(f"网络请求失败，状态码: {response.status_code}，请检查网络连接或稍试。")
         return ['err', 0, 0]
@@ -256,36 +288,102 @@ def str_interpreter(n, mode):
             s += n[i]
     return s
 
+def _extract_initial_state(html_text):
+    marker = 'window.__INITIAL_STATE__'
+    idx = html_text.find(marker)
+    if idx == -1:
+        return None
+    eq_idx = html_text.find('=', idx + len(marker))
+    if eq_idx == -1:
+        return None
+    start = eq_idx + 1
+    while start < len(html_text) and html_text[start].isspace():
+        start += 1
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(html_text, start)
+        return obj
+    except Exception:
+        return None
+
+
+def _clean_chapter_html(raw_html):
+    soup = BeautifulSoup(raw_html, 'html.parser')
+    for tag in soup.find_all(['head', 'style', 'script']):
+        tag.decompose()
+    for tag in soup.find_all(['div', 'span', 'section']):
+        if tag.get('class') and 'novel-fm-asr' in ' '.join(tag.get('class')):
+            tag.decompose()
+    for br in soup.find_all('br'):
+        br.replace_with('\n')
+
+    root = soup.body if soup.body else soup
+    block_tags = ('p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'tr')
+    paragraphs = []
+    for el in root.find_all(block_tags + ('div',)):
+        if el.name == 'div':
+            if el.find(block_tags + ('div',)):
+                continue
+        else:
+            if el.find(block_tags):
+                continue
+        txt = re.sub(r'[ \t\r]+', ' ', el.get_text()).strip()
+        if txt:
+            paragraphs.append(txt)
+
+    clean_content = '\n\n'.join(paragraphs) if paragraphs else root.get_text(separator='\n')
+    clean_content = re.sub(r'\{!--\s*PGC_VOICE:.*?--\}', '', clean_content, flags=re.DOTALL)
+    clean_content = re.sub(r'\n{3,}', '\n\n', clean_content)
+    return clean_content.strip()
+
+
 def down_text(it, mod=1):
     max_retries = config.get('max_retries', 3)
+    timeout = config.get('timeout', 15)
     retry_count = 0
     content = ""
-    
+    failed = True
+    reader_url = f"https://fanqienovel.com/reader/{it}"
+
     while retry_count < max_retries:
         try:
-            # 使用新API获取内容
-            api_url = f"http://yuefanqie.jingluo.love/content?item_id={it}"
-            response = network_manager.make_request(api_url)
-            data = response.json()
-            
-            if data.get("code") == 0:
-                content = data.get("data", {}).get("content", "")
-                # 清理HTML标签并保留段落结构
-                content = re.sub(r'<header>.*?</header>', '', content, flags=re.DOTALL)
-                content = re.sub(r'<footer>.*?</footer>', '', content, flags=re.DOTALL)
-                content = re.sub(r'</?article>', '', content)
-                content = re.sub(r'<p idx="\d+">', '\n', content)
-                content = re.sub(r'</p>', '\n', content)
-                content = re.sub(r'<[^>]+>', '', content)
-                content = re.sub(r'\n{3,}', '\n\n', content).strip()
-                break
+            response = network_manager.make_request(reader_url, timeout=timeout, max_retries=1)
+            html_text = response.text
+
+            raw_html = ""
+            chapter_data = None
+            state = _extract_initial_state(html_text)
+            if isinstance(state, dict):
+                chapter_data = state.get('reader', {}).get('chapterData')
+                if isinstance(chapter_data, dict):
+                    raw_html = chapter_data.get('content', '') or ''
+
+            if not raw_html:
+                page_soup = BeautifulSoup(html_text, 'html.parser')
+                content_div = page_soup.find('div', class_='muye-reader-content')
+                if content_div:
+                    raw_html = str(content_div)
+
+            if raw_html:
+                decoded_html = str_interpreter(raw_html, 0)
+                clean_content = _clean_chapter_html(decoded_html)
+                if clean_content:
+                    content = clean_content
+                    failed = False
+                    break
+                if isinstance(chapter_data, dict) and not chapter_data.get('isChapterLock') and not chapter_data.get('needPay'):
+                    content = "（本章为扉页，无正文内容）"
+                    failed = False
+                    break
+
+            retry_count += 1
+            time.sleep(1 * retry_count)
         except Exception as e:
             print(f"请求失败: {str(e)}, 重试第{retry_count + 1}次...")
             retry_count += 1
             time.sleep(1 * retry_count)
-    
+
     if mod == 1:
-        return content, False  # 第二个参数保持原有逻辑但不再使用
+        return content, failed
     return content
 
 def sanitize_filename(filename):
@@ -1017,41 +1115,21 @@ def down_book_latex(it, chapter_range=""):
 
 
 def select_save_directory():
+    if Tk is None or filedialog is None:
+        return input('当前环境不支持图形界面，请手动输入保存目录路径（直接回车使用默认目录）：').strip()
     root = Tk()
     root.withdraw()
     return filedialog.askdirectory(title='请选择保存小说的文件夹')
 
 def search():
+    print("\n提示：番茄官网搜索接口需要浏览器端动态签名，请在浏览器访问搜索链接后复制书籍链接或ID粘贴到此处下载。")
     while True:
-        key = input("请输入搜索关键词（直接Enter返回）：")
-        if key == '':
+        key = input("请输入搜索关键词（生成官网链接）或直接粘贴书籍链接/ID（直接Enter返回）：").strip()
+        if not key:
             return 'b'
-        url = f"https://api5-normal-lf.fqnovel.com/reading/bookapi/search/page/v/?query={key}&aid=1967&channel=0&os_version=0&device_type=0&device_platform=0&iid=466614321180296&passback={{(page-1)*10}}&version_code=999"
-        response = req.get(url,impersonate="chrome")
-        if response.status_code == 200:
-            data = response.json()
-            if data['code'] == 0:
-                books = data['data']
-                if not books:
-                    print("没有找到相关书籍。")
-                    break
-                for i, book in enumerate(books):
-                    print(f"{i + 1}. 名称：{book['book_data'][0]['book_name']} 作者：{book['book_data'][0]['author']} ID：{book['book_data'][0]['book_id']} 字数：{book['book_data'][0]['word_number']}")
-                while True:
-                    choice_ = input("请选择一个结果, 输入 r 以重新搜索：")
-                    if choice_ == "r":
-                        break
-                    elif choice_.isdigit() and 1 <= int(choice_) <= len(books):
-                        chosen_book = books[int(choice_) - 1]
-                        return chosen_book['book_data'][0]['book_id']
-                    else:
-                        print("输入无效，请重新输入。")
-            else:
-                print("搜索出错，错误码：", data['code'])
-                break
-        else:
-            print("请求失败，状态码：", response.status_code)
-            break
+        if key.isdigit() or key.startswith('http'):
+            return key
+        print(f"请在浏览器访问：https://fanqienovel.com/search/{quote(key)}")
 
 def book2down(inp):
     if str(inp)[:4] == 'http':
@@ -2101,14 +2179,12 @@ while True:
                 book2down.end_chapter = end
                 
                 print(f"\n开始下载第 {start} 章到第 {end} 章...")
-                # 保存原始章节信息
-                original_chapters = down_zj(book_id)[1]
-                # 替换章节信息
-                down_zj = lambda x: (name, filtered_chapters, zt)
-                # 执行下载
-                status = book2down(book_id)
-                # 恢复原始函数
-                down_zj = lambda x: (name, original_chapters, zt)
+                orig_down_zj = down_zj
+                try:
+                    down_zj = lambda x: [name, filtered_chapters.copy(), zt]
+                    status = book2down(book_id)
+                finally:
+                    down_zj = orig_down_zj
                 
                 if status == 'err':
                     print('下载失败')
@@ -2158,19 +2234,20 @@ while True:
         input()
         try:
             with open(urls_path, 'r', encoding='UTF-8') as file:
-                content = file.read()
-                urls = content.replace(' ', '').split('\n')
-            for url in urls:
-                if url[0] != '#':
-                    print(f'开始下载链接: {url}')
-                    try:
-                        status = book2down(url)
-                        if status == 'err':
-                            print(f'链接: {url} 下载失败。')
-                        else:
-                            print(f'链接: {url} 下载完成。')
-                    except Exception as e:
-                        print(f'处理链接 {url} 时出现错误：{e}')
+                lines = file.readlines()
+            for line in lines:
+                url = line.strip()
+                if not url or url.startswith('#'):
+                    continue
+                print(f'开始下载链接: {url}')
+                try:
+                    status = book2down(url)
+                    if status == 'err':
+                        print(f'链接: {url} 下载失败。')
+                    else:
+                        print(f'链接: {url} 下载完成。')
+                except Exception as e:
+                    print(f'处理链接 {url} 时出现错误：{e}')
         except Exception as e:
             print(f'读取 urls.txt 文件时出现错误：{e}')
 

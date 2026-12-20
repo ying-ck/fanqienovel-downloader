@@ -2,7 +2,11 @@
 import requests as req
 from lxml import etree
 from lxml import html
-from tkinter import Tk, filedialog
+try:
+    from tkinter import Tk, filedialog
+except ImportError:
+    Tk = None
+    filedialog = None
 from ebooklib import epub
 from tqdm import tqdm
 from bs4 import BeautifulSoup
@@ -13,13 +17,25 @@ import asyncio
 import sys
 import re
 import zipfile
-import qrcode
+try:
+    import qrcode
+except ImportError:
+    qrcode = None
 from http.server import HTTPServer, SimpleHTTPRequestHandler
-import threading
 import socket
-from html import unescape
+from enum import Enum
+from html import escape as html_escape, unescape
+from urllib.parse import quote
 from flask import Flask, send_file, render_template_string, request, redirect, url_for
 from io import BytesIO
+
+
+class SaveMode(Enum):
+    SINGLE_TXT = 1
+    SPLIT_TXT = 2
+    EPUB = 3
+    HTML = 4
+    LATEX = 5
 
 class DownloadStateManager:
     def __init__(self, data_dir):
@@ -356,7 +372,7 @@ class ConfigChecker:
             
     def check_directories(self, config):
         try:
-            required_dirs = ['data', 'bookstore']
+            required_dirs = ['data', os.path.join('data', 'bookstore')]
             for dir_name in required_dirs:
                 dir_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), dir_name)
                 if not os.path.exists(dir_path) or not os.path.isdir(dir_path):
@@ -409,12 +425,18 @@ headers_lib = [
 headers = headers_lib[random.randint(0, len(headers_lib) - 1)]
 
 zj = {}
+zj_lock = threading.Lock()
 
 def down_zj(it):
     an = {}
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.63 Safari/537.36'}
-    response = req.get('https://fanqienovel.com/page/' + str(it), headers=headers)
+    req_headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
+    timeout = config.get('timeout', 15) if 'config' in globals() else 15
+    try:
+        response = req.get('https://fanqienovel.com/page/' + str(it), headers=req_headers, timeout=timeout)
+    except Exception as e:
+        print(f"[ERROR] 获取书籍目录失败: {e}")
+        return ['err', 0, 0]
     if response.status_code == 200:
         time.sleep(1)
         ele = etree.HTML(response.text)
@@ -424,10 +446,23 @@ def down_zj(it):
             return ['err', 0, 0]
 
         a = ele.xpath('//div[@class="chapter"]/div/a')
-        for i in range(len(a)):
-            an[a[i].text] = a[i].xpath('@href')[0].split('/')[-1]
+        title_counts = {}
+        for elem in a:
+            raw_title = (elem.text or '').strip()
+            hrefs = elem.xpath('@href')
+            if not raw_title or not hrefs:
+                continue
+            chapter_id = hrefs[0].split('/')[-1]
+            count = title_counts.get(raw_title, 0) + 1
+            title_counts[raw_title] = count
+            unique_title = raw_title if count == 1 else f"{raw_title} ({count})"
+            an[unique_title] = chapter_id
 
-        return [title_xpath_result[0], an, ele.xpath('//span[@class="info-label-yellow"]/text()')]
+        zt = ele.xpath('//span[@class="info-label-yellow"]/text()')
+        if not zt:
+            zt = ['未知']
+
+        return [title_xpath_result[0], an, zt]
     else:
         return ['err', 0, 0]
 
@@ -448,31 +483,97 @@ def str_interpreter(n, mode):
     return s
 
 
+def _extract_initial_state(html_text):
+    """从番茄官网阅读页提取 window.__INITIAL_STATE__ JSON 数据"""
+    marker = 'window.__INITIAL_STATE__'
+    idx = html_text.find(marker)
+    if idx == -1:
+        return None
+    eq_idx = html_text.find('=', idx + len(marker))
+    if eq_idx == -1:
+        return None
+    start = eq_idx + 1
+    while start < len(html_text) and html_text[start].isspace():
+        start += 1
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(html_text, start)
+        return obj
+    except Exception:
+        return None
+
+
+def _clean_chapter_html(raw_html):
+    """清洗章节 HTML 并提取干净的正文段落（避免嵌套 p 标签重复与行内 span 断行）"""
+    soup = BeautifulSoup(raw_html, 'html.parser')
+    for tag in soup.find_all(['head', 'style', 'script']):
+        tag.decompose()
+    for tag in soup.find_all(['div', 'span', 'section']):
+        if tag.get('class') and 'novel-fm-asr' in ' '.join(tag.get('class')):
+            tag.decompose()
+    for br in soup.find_all('br'):
+        br.replace_with('\n')
+
+    root = soup.body if soup.body else soup
+    block_tags = ('p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'tr')
+    paragraphs = []
+    for el in root.find_all(block_tags + ('div',)):
+        if el.name == 'div':
+            if el.find(block_tags + ('div',)):
+                continue
+        else:
+            if el.find(block_tags):
+                continue
+        txt = el.get_text()
+        txt = re.sub(r'[ \t\r]+', ' ', txt).strip()
+        if txt:
+            paragraphs.append(txt)
+
+    if paragraphs:
+        clean_content = '\n\n'.join(paragraphs)
+    else:
+        clean_content = root.get_text(separator='\n')
+
+    clean_content = re.sub(r'\{!--\s*PGC_VOICE:.*?--\}', '', clean_content, flags=re.DOTALL)
+    clean_content = re.sub(r'\n{3,}', '\n\n', clean_content)
+    return clean_content.strip()
+
+
 def down_text(it, mod=1):
     """
-    获取章节内容（使用 /api/raw_full 接口，清洗HTML提取纯文本）
+    获取章节内容（直连番茄小说官网阅读页，通过字体映射解密并清洗 HTML 提取纯文本）
     """
-    chapter_api = f"http://101.35.133.34:5000/api/raw_full?item_id={it}"
+    reader_url = f"https://fanqienovel.com/reader/{it}"
     max_retries = config.get('max_retries', 3)
+    timeout = config.get('timeout', 15)
     retry_count = 0
     content = ""
+    failed = True
     retry_delays = [1, 3, 6]
 
     while retry_count < max_retries:
         try:
-            response = network_manager.make_request(chapter_api)
-            response.raise_for_status()
-            data = response.json()
+            response = network_manager.make_request(
+                reader_url,
+                timeout=timeout,
+                max_retries=1
+            )
+            html_text = response.text
 
-            if data.get('code') != 200:
-                error_msg = data.get('message', 'API返回错误')
-                print(f"[ERROR] 章节API错误: {error_msg}")
-                retry_count += 1
-                if retry_count < max_retries:
-                    time.sleep(retry_delays[min(retry_count - 1, len(retry_delays) - 1)])
-                continue
+            raw_html = ""
+            chapter_data = None
+            state = _extract_initial_state(html_text)
+            if isinstance(state, dict):
+                chapter_data = state.get('reader', {}).get('chapterData')
+                if isinstance(chapter_data, dict):
+                    raw_html = chapter_data.get('content', '') or ''
 
-            raw_html = data.get('data', {}).get('content', '')
+            # 兜底：若未从 __INITIAL_STATE__ 取到，则从页面 DOM 中提取
+            if not raw_html:
+                page_soup = BeautifulSoup(html_text, 'html.parser')
+                content_div = page_soup.find('div', class_='muye-reader-content')
+                if content_div:
+                    raw_html = str(content_div)
+
             if not raw_html:
                 print(f"[WARN] 章节ID {it} 返回内容为空")
                 retry_count += 1
@@ -480,35 +581,26 @@ def down_text(it, mod=1):
                     time.sleep(retry_delays[min(retry_count - 1, len(retry_delays) - 1)])
                 continue
 
-            # BeautifulSoup 清洗
-            soup = BeautifulSoup(raw_html, 'html.parser')
-            for tag in soup.find_all(['div', 'span', 'section']):
-                if tag.get('class') and 'novel-fm-asr' in ' '.join(tag.get('class')):
-                    tag.decompose()
-            p_tags = soup.find_all('p')
-            if p_tags:
-                paragraphs = [p.get_text(strip=True) for p in p_tags]
-                clean_content = '\n'.join(paragraphs)
-            else:
-                clean_content = soup.get_text(separator='\n')
-            clean_content = re.sub(r'\{!--\s*PGC_VOICE:.*?--\}', '', clean_content, flags=re.DOTALL)
-            clean_content = re.sub(r'\n\s*\n', '\n\n', clean_content)
-            clean_content = clean_content.strip()
+            # 番茄官网字体混淆解密（mode 0）
+            decoded_html = str_interpreter(raw_html, 0)
+            clean_content = _clean_chapter_html(decoded_html)
 
             if clean_content:
                 content = clean_content
+                failed = False
                 break
-            else:
-                print(f"[WARN] 章节ID {it} 清洗后内容为空")
-                retry_count += 1
-                if retry_count < max_retries:
-                    time.sleep(retry_delays[min(retry_count - 1, len(retry_delays) - 1)])
 
-        except json.JSONDecodeError:
-            print(f"[ERROR] 章节ID {it} - JSON解析失败")
+            # 出版书常见扉页/卷分隔页（如版权页、章封面）本身无正文文字，不应判为下载失败
+            if isinstance(chapter_data, dict) and not chapter_data.get('isChapterLock') and not chapter_data.get('needPay'):
+                content = "（本章为扉页，无正文内容）"
+                failed = False
+                break
+
+            print(f"[WARN] 章节ID {it} 清洗后内容为空")
             retry_count += 1
             if retry_count < max_retries:
                 time.sleep(retry_delays[min(retry_count - 1, len(retry_delays) - 1)])
+
         except Exception as e:
             print(f"[ERROR] 章节ID {it} - 获取失败: {str(e)}")
             retry_count += 1
@@ -516,7 +608,7 @@ def down_text(it, mod=1):
                 time.sleep(retry_delays[min(retry_count - 1, len(retry_delays) - 1)])
 
     if mod == 1:
-        return content, not bool(content)
+        return content, failed
     return content
 
 def sanitize_filename(filename):
@@ -533,7 +625,7 @@ def download_chapter(chapter_title, chapter_id, ozj):
     
     if chapter_title in ozj:
         existing_content = ozj[chapter_title]
-        if isinstance(existing_content, str) and existing_content.startswith('__FAILED__'):
+        if not existing_content or (isinstance(existing_content, str) and existing_content.startswith('__FAILED__')):
             needs_download = True
             is_failed = True
         else:
@@ -541,19 +633,22 @@ def download_chapter(chapter_title, chapter_id, ozj):
                 int(existing_content)
                 needs_download = True
             except:
-                zj[chapter_title] = existing_content
+                with zj_lock:
+                    zj[chapter_title] = existing_content
     
     if chapter_title not in ozj or needs_download:
-        zj[chapter_title], failed = down_text(chapter_id)
+        chapter_content, failed = down_text(chapter_id)
         if failed:
-            zj[chapter_title] = f'__FAILED__:{chapter_id}'
+            chapter_content = f'__FAILED__:{chapter_id}'
+        with zj_lock:
+            zj[chapter_title] = chapter_content
+            cs += 1
+            save_interval = config.get('json_save_interval', 20)
+            if cs >= save_interval:
+                cs = 0
+                with open(book_json_path, 'w', encoding='UTF-8') as json_file:
+                    json.dump(zj, json_file, ensure_ascii=False)
         time.sleep(random.randint(config['delay'][0], config['delay'][1]) / 1000)
-        cs += 1
-        save_interval = config.get('json_save_interval', 20)
-        if cs >= save_interval:
-            cs = 0
-            with open(book_json_path, 'w', encoding='UTF-8') as json_file:
-                json.dump(zj, json_file, ensure_ascii=False)
     return chapter_title, is_failed
 
 def down_book(it, chapter_range=""):
@@ -668,19 +763,26 @@ def down_book(it, chapter_range=""):
             save_path = script_dir
 
     url = f'https://fanqienovel.com/page/{it}'
-    response = req.get(url)
-    soup = BeautifulSoup(response.text, 'html.parser')
-    name_element = soup.find('h1')
-    if name_element:
-        name = name_element.text
-    author_name_element = soup.find('div', class_='author-name')
     author_name = None
-    if author_name_element:
-        author_name = author_name_element.find('span', class_='author-name-text').text
     description = None
-    description_element = soup.find('div', class_='page-abstract-content')
-    if description_element:
-        description = description_element.find('p').text
+    try:
+        response = req.get(url, headers=headers, timeout=config.get('timeout', 15))
+        soup = BeautifulSoup(response.text, 'html.parser')
+        name_element = soup.find('h1')
+        if name_element:
+            name = name_element.text
+        author_name_element = soup.find('div', class_='author-name')
+        if author_name_element:
+            author_span = author_name_element.find('span', class_='author-name-text')
+            if author_span:
+                author_name = author_span.text
+        description_element = soup.find('div', class_='page-abstract-content')
+        if description_element:
+            desc_p = description_element.find('p')
+            if desc_p:
+                description = desc_p.text
+    except Exception as e:
+        print(f"警告: 获取书籍详情元数据失败 ({e})，将使用已有书名继续保存")
 
     fg = config['kgf'] * config['kg']
     if config['save_mode'] == 1:
@@ -743,6 +845,95 @@ def down_book(it, chapter_range=""):
 
     return zt
 
+def _fetch_chapters_with_cache(ordered_chapters, cache_path):
+    """并发下载章节并复用本地 JSON 缓存，返回 (章节内容字典, 成功数, 失败数)"""
+    existing_data = {}
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, 'r', encoding='UTF-8') as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    existing_data = loaded
+        except Exception:
+            existing_data = {}
+
+    results = {}
+    to_download = []
+    for chapter_title, chapter_id in ordered_chapters:
+        cached = existing_data.get(chapter_title)
+        is_valid = False
+        if isinstance(cached, str) and cached and not cached.startswith('__FAILED__'):
+            try:
+                int(cached)
+            except ValueError:
+                is_valid = True
+        if is_valid:
+            results[chapter_title] = cached
+        else:
+            to_download.append((chapter_title, chapter_id))
+
+    if results and to_download:
+        print(f"已从缓存复用 {len(results)} 章，需下载 {len(to_download)} 章")
+    elif results and not to_download:
+        print(f"已从缓存复用全部 {len(results)} 章")
+
+    failed_count = 0
+    if to_download:
+        max_workers = config.get('xc', 5) if 'config' in globals() else 5
+        pbar = tqdm(total=len(to_download))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_map = {
+                executor.submit(down_text, cid): (title, cid)
+                for title, cid in to_download
+            }
+            for future in concurrent.futures.as_completed(future_map):
+                title, cid = future_map[future]
+                try:
+                    content, failed = future.result()
+                except Exception as e:
+                    tqdm.write(f'下载章节 {title} 时出错: {str(e)}')
+                    content, failed = '', True
+                if content and not failed:
+                    results[title] = content
+                    existing_data[title] = content
+                else:
+                    existing_data[title] = f'__FAILED__:{cid}'
+                    failed_count += 1
+                time.sleep(random.randint(config['delay'][0], config['delay'][1]) / 1000)
+                pbar.update(1)
+        pbar.close()
+
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            with open(cache_path, 'w', encoding='UTF-8') as f:
+                json.dump(existing_data, f, ensure_ascii=False)
+        except Exception as e:
+            print(f"保存章节缓存失败: {e}")
+
+    return results, len(results), failed_count
+
+
+def _escape_latex(text):
+    """转义 LaTeX 特殊字符，防止编译报错"""
+    if not text:
+        return ""
+    replacements = [
+        ('\\', r'\textbackslash{}'),
+        ('&', r'\&'),
+        ('%', r'\%'),
+        ('$', r'\$'),
+        ('#', r'\#'),
+        ('_', r'\_'),
+        ('{', r'\{'),
+        ('}', r'\}'),
+        ('~', r'\textasciitilde{}'),
+        ('^', r'\textasciicircum{}'),
+    ]
+    for old, new in replacements:
+        text = text.replace(old, new)
+    return text
+
+
 def download_chapter_epub(chapter_title, chapter_id):
     try:
         tqdm.write(f'下载 {chapter_title}')
@@ -750,7 +941,8 @@ def download_chapter_epub(chapter_title, chapter_id):
         if not chapter_content or failed:
             return chapter_title, None
         
-        formatted_content = '</p><p>'.join(filter(None, chapter_content.split('\n')))
+        paragraphs = [html_escape(p.strip()) for p in chapter_content.split('\n') if p.strip()]
+        formatted_content = '</p><p>'.join(paragraphs)
         time.sleep(random.randint(config['delay'][0], config['delay'][1]) / 1000)
         
         return chapter_title, formatted_content
@@ -763,23 +955,30 @@ def down_book_epub(it, chapter_range=""):
     name, zj, zt = down_zj(it)
     if name == 'err':
         return 'err'
-    zt = zt[0]
+    zt = zt[0] if zt else '未知'
 
     safe_name = sanitize_filename(name + chapter_range)
     print(f'\n开始下载《{name}》，状态"{zt}"')
     book_json_path = os.path.join(bookstore_dir, safe_name + '.json')
 
     url = f'https://fanqienovel.com/page/{it}'
-    response = req.get(url)
-    soup = BeautifulSoup(response.text, 'html.parser')
-    author_name_element = soup.find('div', class_='author-name')
     author_name = None
-    if author_name_element:
-        author_name = author_name_element.find('span', class_='author-name-text').text
     description = None
-    description_element = soup.find('div', class_='page-abstract-content')
-    if description_element:
-        description = description_element.find('p').text
+    try:
+        response = req.get(url, headers=headers, timeout=config.get('timeout', 15))
+        soup = BeautifulSoup(response.text, 'html.parser')
+        author_name_element = soup.find('div', class_='author-name')
+        if author_name_element:
+            author_span = author_name_element.find('span', class_='author-name-text')
+            if author_span:
+                author_name = author_span.text
+        description_element = soup.find('div', class_='page-abstract-content')
+        if description_element:
+            desc_p = description_element.find('p')
+            if desc_p:
+                description = desc_p.text
+    except Exception as e:
+        print(f"警告: 获取书籍详情元数据失败 ({e})，将继续生成 EPUB")
 
     book = epub.EpubBook()
     book.set_identifier(f'fanqie-{it}')
@@ -804,40 +1003,13 @@ def down_book_epub(it, chapter_range=""):
 
     if description:
         intro = epub.EpubHtml(title='简介', file_name='intro.xhtml')
-        intro.content = f'<h1>简介</h1><p>{description}</p>'
+        intro_paras = ''.join(f'<p>{html_escape(p.strip())}</p>' for p in description.split('\n') if p.strip())
+        intro.content = f'<h1>简介</h1>{intro_paras}'
         book.add_item(intro)
 
-    chapters = []
-    cs = 0
-    tcs = 0
-    tasks = []
-    success_count = 0
-    failed_count = 0
-    
-    if 'xc' in config:
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=config['xc'])
-    else:
-        executor = concurrent.futures.ThreadPoolExecutor()
-    
-    pbar = tqdm(total=len(zj))
-    
     ordered_chapters = list(zj.items())
-    for chapter_title, chapter_id in ordered_chapters:
-        tasks.append(executor.submit(download_chapter_epub, chapter_title, chapter_id))
-    
-    downloaded_chapters = {}
-    for future in concurrent.futures.as_completed(tasks):
-        chapter_title, chapter_content = future.result()
-        if chapter_content:
-            downloaded_chapters[chapter_title] = chapter_content
-            success_count += 1
-        else:
-            failed_count += 1
-        pbar.update(1)
-    
-    # 关闭线程池释放资源
-    executor.shutdown(wait=True)
-    
+    downloaded_raw, success_count, failed_count = _fetch_chapters_with_cache(ordered_chapters, book_json_path)
+
     # 显示下载统计
     print(f"\n📊 EPUB下载统计:")
     print(f"   ✓ 成功: {success_count} 章")
@@ -845,11 +1017,14 @@ def down_book_epub(it, chapter_range=""):
         print(f"   ✗ 失败: {failed_count} 章")
     print("")
     
+    chapters = []
     for chapter_title, _ in ordered_chapters:
-        if chapter_title in downloaded_chapters:
-            chapter_content = downloaded_chapters[chapter_title]
-            c = epub.EpubHtml(title=chapter_title, file_name=f'chapter_{len(chapters)+1}.xhtml')
-            c.content = f'<h1>{chapter_title}</h1><p>{chapter_content}</p>'
+        if chapter_title in downloaded_raw:
+            raw_content = downloaded_raw[chapter_title]
+            paragraphs = ''.join(f'<p>{html_escape(p.strip())}</p>' for p in raw_content.split('\n') if p.strip())
+            c = epub.EpubHtml(title=chapter_title, file_name=f'chapter_{len(chapters)+1}.xhtml', lang='zh-CN')
+            c.content = f'<h1>{html_escape(chapter_title)}</h1>{paragraphs}'
+            c.add_item(nav_css)
             book.add_item(c)
             chapters.append(c)
 
@@ -859,221 +1034,177 @@ def down_book_epub(it, chapter_range=""):
     book.add_item(epub.EpubNcx())
     book.add_item(epub.EpubNav())
 
-    if not config['save_path']:
-        config['save_path'] = script_dir
-    epub.write_epub(os.path.join(config['save_path'], f'{safe_name}.epub'), book)
+    save_path = config['save_path'] or script_dir
+    os.makedirs(save_path, exist_ok=True)
+    epub_path = os.path.join(save_path, f'{safe_name}.epub')
+    epub.write_epub(epub_path, book)
+    print(f'已保存为EPUB文件：{epub_path}')
 
     return 's'
 
 def down_book_html(book_id, chapter_range=""):
+    global zj, book_json_path
     name, zj, zt = down_zj(book_id)
     if name == 'err':
         return 'err'
-    
-    # 修正打印语句的格式化参数
-    print('\n开始下载《%s》，状态：%s' % (name, zt))  # 添加zt参数
-    
+    zt_text = zt[0] if isinstance(zt, list) and zt else str(zt)
+
+    safe_name = sanitize_filename(name + chapter_range)
+    print(f'\n开始下载《{name}》，状态：{zt_text}')
+    book_json_path = os.path.join(bookstore_dir, safe_name + '.json')
+
+    ordered_chapters = list(zj.items())
+    downloaded_chapters, success_count, failed_count = _fetch_chapters_with_cache(ordered_chapters, book_json_path)
+    print(f"\n📊 HTML下载统计:\n   ✓ 成功: {success_count} 章")
+    if failed_count > 0:
+        print(f"   ✗ 失败: {failed_count} 章")
+
     # 检查保存路径
-    save_path = config['save_path'] if config['save_path'] != '' else os.getcwd()
-    book_dir = os.path.join(save_path, sanitize_filename(name))
-    
-    # 创建书籍目录
-    if not os.path.exists(book_dir):
-        os.makedirs(book_dir)
-    
+    save_path = config['save_path'] if config['save_path'] else script_dir
+    book_dir = os.path.join(save_path, safe_name)
+    os.makedirs(book_dir, exist_ok=True)
+
     # 生成HTML文件
     html_path = os.path.join(book_dir, 'index.html')
     with open(html_path, 'w', encoding='UTF-8') as f:
-        # 修改为使用双引号包裹字符串
         f.write(f"""<!DOCTYPE html>
-<html>
+<html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <title>{name}</title>
+    <title>{html_escape(name)}</title>
     <style>
-        body {{ max-width: 800px; margin: 0 auto; padding: 20px; }}
+        body {{ max-width: 800px; margin: 0 auto; padding: 20px; line-height: 1.8; }}
         h1 {{ text-align: center; }}
+        .status {{ text-align: center; color: #666; margin-bottom: 30px; }}
         .chapter {{ margin-bottom: 40px; }}
+        .content p {{ text-indent: 2em; margin: 0.6em 0; }}
     </style>
 </head>
 <body>
-    <h1>{name}</h1>
-    <div class="status">状态：{zt}</div>
+    <h1>{html_escape(name)}</h1>
+    <div class="status">状态：{html_escape(zt_text)}</div>
 """)
-        
-        # 修改内容替换方式
-        for chap_title in zj:
-            content = zj[chap_title]
-            # 使用单引号包裹替换参数
-            formatted_content = content.replace('\n', '<br/>')
-            f.write(f'    <div class="chapter">\n')
-            f.write(f'        <h2>{chap_title}</h2>\n')
-            f.write(f'        <div class="content">\n')
-            f.write(f'            {formatted_content}\n')  # 移除内联替换
-            f.write(f'        </div>\n')
-            f.write(f'    </div>\n')
-        
+
+        for chap_title, _ in ordered_chapters:
+            content = downloaded_chapters.get(chap_title)
+            if not content:
+                continue
+            paragraphs = ''.join(f'<p>{html_escape(p.strip())}</p>\n' for p in content.split('\n') if p.strip())
+            f.write('    <div class="chapter">\n')
+            f.write(f'        <h2>{html_escape(chap_title)}</h2>\n')
+            f.write('        <div class="content">\n')
+            f.write(f'            {paragraphs}')
+            f.write('        </div>\n')
+            f.write('    </div>\n')
+
         f.write('</body>\n</html>')
-    
+
     print(f'已保存为HTML文件：{html_path}')
     return 'suc'
 
 def download_chapter_latex(chapter_title, chapter_id, existing_json_content):
-    global zj, cs, book_json_path ,book_dir, json
+    global zj, cs, book_json_path, book_dir, json
     f = False
     if chapter_title in existing_json_content:
-        try:
-            int(existing_json_content[chapter_title])
+        existing_val = existing_json_content[chapter_title]
+        if not existing_val or (isinstance(existing_val, str) and existing_val.startswith('__FAILED__')):
             f = True
-        except:
-            zj[chapter_title] = existing_json_content[chapter_title]
+        else:
+            try:
+                int(existing_val)
+                f = True
+            except Exception:
+                zj[chapter_title] = existing_val
     else:
         f = True
     if f:
         tqdm.write(f'下载 {chapter_title}')
-        chapter_content, _ = down_text(chapter_id)
+        chapter_content, failed = down_text(chapter_id)
+        if failed:
+            return None
         time.sleep(random.randint(config['delay'][0], config['delay'][1]) / 1000)
 
-        # 每章都保存 JSON 文件
-        existing_json_content[chapter_title] = chapter_content
-        with open(book_json_path, 'w', encoding='UTF-8') as json_file:
-            json.dump(existing_json_content, json_file, ensure_ascii=False)
+        with zj_lock:
+            existing_json_content[chapter_title] = chapter_content
+            with open(book_json_path, 'w', encoding='UTF-8') as json_file:
+                json.dump(existing_json_content, json_file, ensure_ascii=False)
 
-        # 将章节内容转换为 LaTeX 格式
-        chapter_content = chapter_content.replace('\\', '\\textbackslash')
-        chapter_content = chapter_content.replace('_', '\\_')
-        chapter_content = chapter_content.replace('{', '\\{')
-        chapter_content = chapter_content.replace('}', '\\}')
-        chapter_content = chapter_content.replace('$', '\\$')
-        chapter_content = chapter_content.replace('#', '\\#')
-        chapter_content = chapter_content.replace('%', '\\%')
-        chapter_content = chapter_content.replace('&', '\\&')
-        chapter_content = chapter_content.replace('\n', '\n\n') # 段落分隔
-        
-        return f"\\chapter{{{chapter_title}}}\n{chapter_content}\n"
+        escaped_content = _escape_latex(chapter_content).replace('\n', '\n\n')
+        return f"\\chapter{{{_escape_latex(chapter_title)}}}\n{escaped_content}\n"
     return None
 
 
-def down_book_latex(book_id):
+def down_book_latex(book_id, chapter_range=""):
+    global zj, book_json_path
     name, zj, zt = down_zj(book_id)
     if name == 'err':
         return 'err'
-    
-    # 修正状态显示
-    print(f'\n开始生成《{name}》LaTeX文档，状态：{zt}')
-    
-    # 创建输出目录
-    save_path = config['save_path'] if config['save_path'] != '' else os.getcwd()
-    book_dir = os.path.join(save_path, sanitize_filename(name))
-    
-    if not os.path.exists(book_dir):
-        os.makedirs(book_dir)
-    
-    # 生成主文件
-    tex_path = os.path.join(book_dir, f'{sanitize_filename(name)}.tex')
-    with open(tex_path, 'w', encoding='UTF-8') as f:
-        f.write(fr'''\documentclass[a4paper,12pt]{{article}}
-\usepackage[utf8]{{inputenc}}
-\usepackage{{ctex}}
-\title{{{name}}}
-\author{{}}
-\date{{状态：{zt}}}
+    zt_text = zt[0] if isinstance(zt, list) and zt else str(zt)
 
-\begin{{document}}
-\maketitle
-''')
-        
-        # 修改为使用原始字符串
-        for chap_title in zj:
-            content = zj[chap_title].replace('\n', r'\n\n')
-            f.write(fr'\section{{{chap_title}}}\n{content}\n')
-        
-        f.write(r'\end{document}')
-    
+    safe_name = sanitize_filename(name + chapter_range)
+    print(f'\n开始生成《{name}》LaTeX文档，状态：{zt_text}')
+    book_json_path = os.path.join(bookstore_dir, safe_name + '.json')
+
+    ordered_chapters = list(zj.items())
+    downloaded_chapters, success_count, failed_count = _fetch_chapters_with_cache(ordered_chapters, book_json_path)
+    print(f"\n📊 LaTeX下载统计:\n   ✓ 成功: {success_count} 章")
+    if failed_count > 0:
+        print(f"   ✗ 失败: {failed_count} 章")
+
+    # 创建输出目录
+    save_path = config['save_path'] if config['save_path'] else script_dir
+    book_dir = os.path.join(save_path, safe_name)
+    os.makedirs(book_dir, exist_ok=True)
+
+    # 生成主文件
+    tex_path = os.path.join(book_dir, f'{safe_name}.tex')
+    with open(tex_path, 'w', encoding='UTF-8') as f:
+        f.write(
+            "\\documentclass[a4paper,12pt]{article}\n"
+            "\\usepackage[utf8]{inputenc}\n"
+            "\\usepackage{ctex}\n"
+            f"\\title{{{_escape_latex(name)}}}\n"
+            "\\author{}\n"
+            f"\\date{{状态：{_escape_latex(zt_text)}}}\n\n"
+            "\\begin{document}\n"
+            "\\maketitle\n\n"
+        )
+
+        for chap_title, _ in ordered_chapters:
+            content = downloaded_chapters.get(chap_title)
+            if not content:
+                continue
+            paragraphs = [_escape_latex(p.strip()) for p in content.split('\n') if p.strip()]
+            escaped_content = '\n\n'.join(paragraphs)
+            f.write(f"\\section{{{_escape_latex(chap_title)}}}\n\n{escaped_content}\n\n")
+
+        f.write("\\end{document}\n")
+
     print(f'已生成LaTeX源文件：{tex_path}')
     return 'suc'
 
 def select_save_directory():
+    if Tk is None or filedialog is None:
+        return input('当前环境不支持图形界面，请手动输入保存目录路径（直接回车使用默认目录）：').strip()
     root = Tk()
     root.withdraw()
     return filedialog.askdirectory(title='请选择保存小说的文件夹')
 
 
 def search():
-    page = 1
+    """搜索书籍（说明官方搜索限制并支持直接粘贴链接/ID跳转下载）"""
+    print("\n提示：原第三方搜索服务（101.35.133.34）已下线，番茄官网搜索接口需要浏览器端动态签名。")
+    print("你可以在浏览器中打开 https://fanqienovel.com/search/<关键词> 找到目标书籍，")
+    print("然后直接在此处粘贴书籍链接或数字ID开始下载。")
     while True:
-        key = input("请输入搜索关键词（直接Enter返回）：")
-        if key == '':
+        key = input("\n请输入关键词（生成官网搜索链接）或直接粘贴书籍链接/ID（直接Enter返回）：").strip()
+        if not key:
             return 'b'
-
-        while True:
-            offset = (page - 1) * 10
-            api_url = f"http://101.35.133.34:5000/api/search?key={key}&offset={offset}"
-            try:
-                response = network_manager.make_request(api_url)
-                data = response.json()
-
-                # 检查新API返回状态
-                if data.get("code") != 200:
-                    print(f"搜索失败：{data.get('message', '未知错误')}")
-                    break
-
-                # 提取书籍列表
-                books = []
-                search_tabs = data.get("data", {}).get("search_tabs", [])
-                for tab in search_tabs:
-                    if tab.get("title") == "书籍":
-                        books = tab.get("data", [])
-                        break
-                # 如果没找到"书籍"tab，则取第一个非空tab
-                if not books and search_tabs:
-                    books = search_tabs[0].get("data", [])
-
-                if not books:
-                    print("未找到相关书籍")
-                    break
-
-                print(f"\n━━━ 第 {page} 页搜索结果 ━━━")
-                for i, book_item in enumerate(books):
-                    # 新API中书籍信息在 book_data 数组中
-                    book_info = book_item.get("book_data", [{}])[0]
-                    book_name = book_info.get("book_name", "未知书名")
-                    author = book_info.get("author", "未知作者")
-                    book_id = book_info.get("book_id", "未知ID")
-                    word_count = book_info.get("word_number", "未知")
-                    creation_status = book_info.get("creation_status", "未知")
-                    
-                    status_text = "连载中" if creation_status == 0 else "已完结"
-                    
-                    print(f"\n{i + 1}. 《{book_name}》")
-                    print(f"   作者: {author}")
-                    print(f"   状态: {status_text} | 字数: {word_count}")
-                    print(f"   ID: {book_id}")
-
-                print(f"\n━━━━━━━━━━━━━━━━━━━━━━")
-                choice = input("请选择操作（输入序号下载/输入页码翻页/输入r重新搜索）：")
-                if choice == 'r':
-                    break
-                elif choice.isdigit():
-                    num = int(choice)
-                    if 1 <= num <= len(books):
-                        selected_book = books[num - 1].get("book_data", [{}])[0]
-                        return selected_book.get("book_id")
-                    else:
-                        print("序号超出范围，请重新输入")
-                else:
-                    try:
-                        page = int(choice)
-                        print(f"正在加载第 {page} 页...")
-                    except ValueError:
-                        print("输入无效，请重新输入")
-
-            except json.JSONDecodeError:
-                print(ErrorHandler.get_human_readable_error(Exception('json'), context="搜索结果解析"))
-                break
-            except Exception as e:
-                print(ErrorHandler.get_human_readable_error(e, context="搜索请求"))
-                break
+        if key.isdigit() or key.startswith('http'):
+            return key
+        search_url = f"https://fanqienovel.com/search/{quote(key)}"
+        print(f"请在浏览器访问：{search_url}")
+        print("找到书籍后，复制页面链接（如 https://fanqienovel.com/page/xxxx）或书籍ID粘贴到下方即可下载。")
 def book2down(inp):
     if str(inp)[:4] == 'http':
         inp = inp.split('?')[0].split('/')[-1]
@@ -1101,7 +1232,7 @@ def book2down(inp):
         elif config['save_mode'] == 4:
             status = down_book_html(book_id, chapter_range)
         elif config['save_mode'] == 5:
-            status = down_book_latex(book_id)
+            status = down_book_latex(book_id, chapter_range)
         else:
             status = down_book(book_id, chapter_range)
             
@@ -1154,6 +1285,18 @@ class Config:
             self.config = self.default_config.copy()
         else:
             self.config = self.load_config()
+        # 兼容 Web 版（server.py）的属性访问方式
+        self.kg = self.config.get('kg', 2)
+        self.kgf = self.config.get('kgf', '　')
+        self.delay = list(self.config.get('delay', [20, 80]))
+        self.save_path = self.config.get('save_path', '')
+        raw_mode = self.config.get('save_mode', 1)
+        try:
+            self.save_mode = raw_mode if isinstance(raw_mode, SaveMode) else SaveMode(int(raw_mode))
+        except Exception:
+            self.save_mode = SaveMode.SINGLE_TXT
+        self.space_mode = self.config.get('space_mode', 'halfwidth')
+        self.xc = self.config.get('xc', 5)
             
     def create_directories(self):
         """创建必要的目录和文件"""
@@ -1198,6 +1341,13 @@ class Config:
         
     def __setitem__(self, key, value):
         self.config[key] = value
+        if key == 'save_mode':
+            try:
+                self.save_mode = value if isinstance(value, SaveMode) else SaveMode(int(value))
+            except Exception:
+                pass
+        elif key in ('kg', 'kgf', 'delay', 'save_path', 'space_mode', 'xc'):
+            setattr(self, key, value)
         self.save_config()
         
     def __contains__(self, key):
@@ -1565,6 +1715,8 @@ class ShareManager:
 
     def _generate_qrcode(self, url):
         """生成二维码图片的字节流"""
+        if qrcode is None:
+            raise RuntimeError("未安装 qrcode 库，无法生成二维码（可执行 pip install qrcode[pil] 安装）")
         qr = qrcode.QRCode(version=1, box_size=10, border=5)
         qr.add_data(url)
         qr.make(fit=True)
@@ -1606,15 +1758,15 @@ class ShareManager:
         print("\n分享服务已停止")
 
     def share_book(self, book_id, valid_hours=24, password=None):
-        zip_path = self._pack_book(book_id)
-        if not zip_path:
-            return None
-
         book_info = down_zj(book_id)
         if book_info[0] == 'err':
             return None
 
-        share_id = str(int(time.time()))
+        zip_path = self._pack_book(book_id, book_info=book_info)
+        if not zip_path:
+            return None
+
+        share_id = f"{book_id}_{int(time.time() * 1000)}"
         expire_time = time.time() + valid_hours * 3600
         filename = os.path.basename(zip_path)
         
@@ -1636,25 +1788,36 @@ class ShareManager:
             "expire_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expire_time))
         }
 
-    def _pack_book(self, book_id):
-        book_info = down_zj(book_id)
+    def _pack_book(self, book_id, book_info=None):
+        if book_info is None:
+            book_info = down_zj(book_id)
         if book_info[0] == 'err':
             return None
         book_name = sanitize_filename(book_info[0])
         
         # 如果没有设置保存路径，使用脚本目录
         save_path = config['save_path'] if config['save_path'] else config.script_dir
-        source_path = os.path.join(save_path, f"{book_name}.txt")
-        
-        # 检查文件是否存在
-        if not os.path.exists(source_path):
-            print(f"找不到小说文件: {source_path}")
+        candidates = [
+            os.path.join(save_path, f"{book_name}.txt"),
+            os.path.join(save_path, f"{book_name}.epub"),
+            os.path.join(save_path, book_name),
+        ]
+        source_path = next((p for p in candidates if os.path.exists(p)), None)
+        if not source_path:
+            print(f"找不到小说文件: {candidates[0]}")
             return None
         
         zip_path = os.path.join(self.share_base_dir, f"{book_name}.zip")
         try:
-            with zipfile.ZipFile(zip_path, 'w') as zipf:
-                zipf.write(source_path, arcname=f"{book_name}.txt")
+            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+                if os.path.isdir(source_path):
+                    for root_dir, _, files in os.walk(source_path):
+                        for fn in files:
+                            full_p = os.path.join(root_dir, fn)
+                            arcname = os.path.relpath(full_p, save_path)
+                            zipf.write(full_p, arcname=arcname)
+                else:
+                    zipf.write(source_path, arcname=os.path.basename(source_path))
             return zip_path
         except Exception as e:
             print(f"打包文件时出错: {str(e)}")
@@ -1761,73 +1924,66 @@ def restore_backup():
         print(f"恢复过程出错: {e}")
         return False
 
-# 初始化并运行配置检查器
-config_checker = ConfigChecker()
-config_check_result = config_checker.perform_check(config.config_path, config.config)
-
-# 根据检查结果创建目录或退出
-if config_check_result:
-    config.create_directories()  # 创建必要的目录
-else:
-    print("\n警告：配置检查未完全通过，建议检查配置文件或重新生成配置文件。")
-    choice = input("是否继续运行程序？(y/n): ")
-    if choice.lower() != 'y':
-        print("程序退出。")
-        sys.exit(1)
-    config.create_directories()  # 用户选择继续时也创建目录
-
-# 使用Config实例中的路径
+# 使用Config实例中的路径（供 CLI 与 Web 模块共同使用，无交互副作用）
 script_dir = config.script_dir
 data_dir = config.data_dir
 bookstore_dir = config.bookstore_dir
 record_path = os.path.join(data_dir, 'record.json')
 config_path = config.config_path
-
-a = """
-███████╗ █████╗ ███╗   ██╗ ██████╗ ██╗███████╗    ██████╗ ██╗     
-██╔════╝██╔══██╗████╗  ██║██╔═══██╗██║██╔════╝    ██╔══██╗██║     
-█████╗  ███████║██╔██╗ ██║██║   ██║██║█████╗      ██║  ██║██║     
-██╔══╝  ██╔══██║██║╚██╗██║██║▄▄ ██║██║██╔══╝      ██║  ██║██║     
-██║     ██║  ██║██║ ╚████║╚██████╔╝██║███████╗    ██████╔╝███████╗
-╚═╝     ╚═╝  ╚═╝╚═╝  ╚═══╝ ╚══▀▀═╝ ╚═╝╚══════╝    ╚═════╝ ╚══════╝
-"""
-
-print(a)
-print('本程序完全免费。\nGithub: https://github.com/ying-ck/fanqienovel-downloader\n作者：Yck & qxqycb')
-print("此API与本程序没有丝毫关系仅用于学习交流，若有侵权纯属无意，联系yqyisshuai@163.com删除")
-
-# 检查备份
-backup_path = get_backup_path()
-if os.path.exists(backup_path) and config['auto_backup']:
-    choice = input("检测到备份文件，是否恢复？1.恢复  2.跳过：")
-    if choice == '1':
-        if restore_backup():
-            print("备份恢复成功！")
-        else:
-            print("备份恢复失败，将使用默认配置。")
-    elif choice != '2':
-        print("输入无效，跳过恢复")
-elif not config['auto_backup']:
-    print("自动备份功能已关闭")
-else:
-    print("未检测到备份文件")
-
-# 初始化网络管理器并检测网络状态
-print('\n正在初始化网络连接...')
 network_manager = NetworkManager()
-
-# 初始化下载状态管理器
 download_state_manager = DownloadStateManager(data_dir)
 
-# 检查是否有未完成的下载
-unfinished = download_state_manager.get_unfinished_downloads()
-if unfinished:
-    print("\n⚠ 发现未完成的下载:")
-    for item in unfinished:
-        progress = (item['completed_chapters'] / item['total_chapters'] * 100) if item['total_chapters'] > 0 else 0
-        print(f"   - 《{item['book_name']}》 (ID: {item['book_id']})")
-        print(f"     进度: {item['completed_chapters']}/{item['total_chapters']}章 ({progress:.1f}%)")
-    print("\n继续运行将自动恢复这些下载...\n")
+
+class NovelDownloader:
+    """兼容 Web 版（server.py）的下载器接口"""
+    def __init__(self, config, progress_callback=None, log_callback=None):
+        self.config = config
+        self.progress_callback = progress_callback or self._default_progress
+        self.log_callback = log_callback or print
+        self.zj = {}
+        self.cs = 0
+        self.tcs = 0
+        self.book_json_path = None
+
+    def _default_progress(self, current, total, desc='', chapter=''):
+        pass
+
+    def _get_chapter_list(self, novel_id):
+        if isinstance(novel_id, str) and novel_id.startswith('http'):
+            novel_id = novel_id.split('?')[0].split('/')[-1]
+        return down_zj(novel_id)
+
+    def _download_chapter(self, title, chapter_id, existing_content):
+        if isinstance(existing_content, dict) and title in existing_content:
+            cached = existing_content[title]
+            if isinstance(cached, str) and cached and not cached.startswith('__FAILED__'):
+                return cached
+        content, failed = down_text(chapter_id)
+        delay_cfg = getattr(self.config, 'delay', [20, 80])
+        if isinstance(delay_cfg, list) and len(delay_cfg) >= 2:
+            time.sleep(random.randint(delay_cfg[0], delay_cfg[1]) / 1000)
+        if failed or not content:
+            return None
+        return content
+
+    def search_novel(self, keyword):
+        self.log_callback("提示：番茄官网搜索接口需要浏览器动态签名，请直接输入书籍ID或链接下载")
+        return []
+
+    def get_downloaded_novels(self):
+        novels = []
+        bdir = getattr(self.config, 'bookstore_dir', bookstore_dir)
+        if os.path.exists(bdir):
+            for fname in os.listdir(bdir):
+                if fname.endswith('.json'):
+                    parts = fname.split('_', 1)
+                    if len(parts) == 2 and parts[0].isdigit():
+                        novels.append({
+                            'novel_id': parts[0],
+                            'name': os.path.splitext(parts[1])[0]
+                        })
+        return novels
+
 
 def export_audiobook(book_id, chapter_range=""):
     try:
@@ -1835,29 +1991,37 @@ def export_audiobook(book_id, chapter_range=""):
         if name == 'err':
             print("获取章节信息失败")
             return
-            
-        safe_name = sanitize_filename(name + chapter_range)
-        audio_dir = os.path.join(script_dir, f"{safe_name}_audio")
-        if not os.path.exists(audio_dir):
-            os.makedirs(audio_dir)
-            
-        print(f"\n开始获取《{name}》的音频")
-        
+        if not chapters:
+            print("未获取到任何章节")
+            return
+
         # 获取音频链接的函数
         def get_audio_url(chapter_id):
             try:
                 api_url = f"https://reading.snssdk.com/reading/reader/audio/playinfo/?tone_id=1&item_ids={chapter_id}&pv_player=-1&aid=1967"
-                response = req.get(api_url, headers=headers, timeout=30)
-                if response.status_code == 200:
+                response = req.get(api_url, headers=headers, timeout=15)
+                if response.status_code == 200 and response.text:
                     data = response.json()
                     if data.get("code") == 0 and data.get("data"):
-                        # 提取main_url
                         main_url = data["data"][0].get("main_url")
                         if main_url:
                             return main_url
                 return None
-            except Exception as e:
+            except Exception:
                 return None
+
+        # 先探测首章音频接口是否可用，避免接口失效时无意义遍历全部章节
+        first_cid = next(iter(chapters.values()))
+        if not get_audio_url(first_cid):
+            print("\n✗ 有声书音频接口当前返回为空（番茄官方音频接口已开启客户端签名鉴权，无法直连获取）。")
+            return
+
+        safe_name = sanitize_filename(name + chapter_range)
+        audio_dir = os.path.join(script_dir, f"{safe_name}_audio")
+        if not os.path.exists(audio_dir):
+            os.makedirs(audio_dir)
+
+        print(f"\n开始获取《{name}》的音频")
         
         # 下载音频文件的函数
         def download_audio(chapter_title, chapter_id):
@@ -1941,12 +2105,13 @@ def share_multiple_books():
         print("没有找到已下载的小说")
         return
         
-    print("\n请输入要分享的小说序号（用顿号分隔，如：1、2、4）")
-    choice = input("输入序号：")
+    print("\n请输入要分享的小说序号（支持用顿号、逗号或空格分隔，如：1、2、4）")
+    choice = input("输入序号：").strip()
     
     try:
         # 解析用户输入的序号
-        indices = [int(x.strip()) for x in choice.split('、')]
+        tokens = [x for x in re.split(r'[、,，\s]+', choice) if x]
+        indices = [int(x) for x in tokens]
         selected_books = []
         
         # 验证序号是否有效
@@ -1994,13 +2159,72 @@ def share_multiple_books():
     except Exception as e:
         print(f"分享过程出错：{str(e)}")
 
-# 初始化分享管理器
-share_manager = ShareManager()
+share_manager = None
 
-# 主循环
-while True:
-    print('\n输入书的id或链接直接下载\n输入下面的数字进入其他功能:')
-    print('''
+
+def run_cli():
+    global down_zj, share_manager
+
+    # 初始化并运行配置检查器
+    config_checker = ConfigChecker()
+    config_check_result = config_checker.perform_check(config.config_path, config.config)
+
+    # 根据检查结果创建目录或退出
+    if config_check_result:
+        config.create_directories()
+    else:
+        print("\n警告：配置检查未完全通过，建议检查配置文件或重新生成配置文件。")
+        choice = input("是否继续运行程序？(y/n): ")
+        if choice.lower() != 'y':
+            print("程序退出。")
+            sys.exit(1)
+        config.create_directories()
+
+    banner = """
+███████╗ █████╗ ███╗   ██╗ ██████╗ ██╗███████╗    ██████╗ ██╗     
+██╔════╝██╔══██╗████╗  ██║██╔═══██╗██║██╔════╝    ██╔══██╗██║     
+█████╗  ███████║██╔██╗ ██║██║   ██║██║█████╗      ██║  ██║██║     
+██╔══╝  ██╔══██║██║╚██╗██║██║▄▄ ██║██║██╔══╝      ██║  ██║██║     
+██║     ██║  ██║██║ ╚████║╚██████╔╝██║███████╗    ██████╔╝███████╗
+╚═╝     ╚═╝  ╚═╝╚═╝  ╚═══╝ ╚══▀▀═╝ ╚═╝╚══════╝    ╚═════╝ ╚══════╝
+"""
+
+    print(banner)
+    print('本程序完全免费。\nGithub: https://github.com/ying-ck/fanqienovel-downloader\n作者：Yck & qxqycb')
+
+    # 检查备份
+    backup_path = get_backup_path()
+    if os.path.exists(backup_path) and config['auto_backup']:
+        choice = input("检测到备份文件，是否恢复？1.恢复  2.跳过：")
+        if choice == '1':
+            if restore_backup():
+                print("备份恢复成功！")
+            else:
+                print("备份恢复失败，将使用默认配置。")
+        elif choice != '2':
+            print("输入无效，跳过恢复")
+    elif not config['auto_backup']:
+        print("自动备份功能已关闭")
+    else:
+        print("未检测到备份文件")
+
+    # 检查是否有未完成的下载
+    unfinished = download_state_manager.get_unfinished_downloads()
+    if unfinished:
+        print("\n⚠ 发现未完成的下载:")
+        for item in unfinished:
+            progress = (item['completed_chapters'] / item['total_chapters'] * 100) if item['total_chapters'] > 0 else 0
+            print(f"   - 《{item['book_name']}》 (ID: {item['book_id']})")
+            print(f"     进度: {item['completed_chapters']}/{item['total_chapters']}章 ({progress:.1f}%)")
+        print("\n继续运行将自动恢复这些下载...\n")
+
+    # 初始化分享管理器
+    share_manager = ShareManager()
+
+    # 主循环
+    while True:
+        print('\n输入书的id或链接直接下载\n输入下面的数字进入其他功能:')
+        print('''
 1. 更新小说
 2. 搜索
 3. 批量下载
@@ -2013,249 +2237,239 @@ while True:
 10.分享小说
 ''')
 
-    inp = input()
+        inp = input().strip()
 
-    if inp == '1':
-        # 更新操作
-        with open(record_path, 'r', encoding='UTF-8') as f:
-            records = json.load(f)
-        new_records = []
-        for book_id in tqdm(records):
-            status = book2down(book_id)
-            if status != 'err' and status != '已完结':
-                new_records.append(book_id)
-        with open(record_path, 'w', encoding='UTF-8') as f:
-            json.dump(new_records, f)
-        print('更新完成')
+        if inp == '1':
+            # 更新操作
+            if not os.path.exists(record_path):
+                print('暂无下载记录，无法更新')
+                continue
+            with open(record_path, 'r', encoding='UTF-8') as f:
+                records = json.load(f)
+            if not records:
+                print('下载记录为空')
+                continue
+            new_records = []
+            for book_id in tqdm(records):
+                status = book2down(book_id)
+                if status != 'err':
+                    new_records.append(book_id)
+            with open(record_path, 'w', encoding='UTF-8') as f:
+                json.dump(new_records, f)
+            print('更新完成')
 
-    elif inp == '9':
-        print("\n开始执行程序自检...")
-        check_results = config.self_check()
-        
-        # 打印检查结果
-        categories = {
-            'runtime_env': '运行环境检查',
-            'files_and_dirs': '文件和目录检查',
-            'permissions': '权限检查',
-            'config': '配置文件检查'
-        }
-        
-        all_passed = True
-        for category, title in categories.items():
-            result = check_results[category]
-            status = "通过" if result['status'] else "失败"
-            print(f"\n{title} - {status}")
-            for detail in result['details']:
-                print(f"  {detail}")
-            if not result['status']:
-                all_passed = False
-        
-        if all_passed:
-            print("\n✓ 所有检查项目通过！程序运行环境正常。")
-        else:
-            print("\n✗ 检查发现问题，请查看上述详细信息并解决相关问题。")
+        elif inp == '9':
+            print("\n开始执行程序自检...")
+            check_results = config.self_check()
             
-        input("\n按Enter键继续...")
+            categories = {
+                'runtime_env': '运行环境检查',
+                'files_and_dirs': '文件和目录检查',
+                'permissions': '权限检查',
+                'config': '配置文件检查'
+            }
+            
+            all_passed = True
+            for category, title in categories.items():
+                result = check_results[category]
+                status = "通过" if result['status'] else "失败"
+                print(f"\n{title} - {status}")
+                for detail in result['details']:
+                    print(f"  {detail}")
+                if not result['status']:
+                    all_passed = False
+            
+            if all_passed:
+                print("\n✓ 所有检查项目通过！程序运行环境正常。")
+            else:
+                print("\n✗ 检查发现问题，请查看上述详细信息并解决相关问题。")
+                
+            input("\n按Enter键继续...")
 
-    elif inp == '8':
-        book_id = input("请输入书籍ID或链接：")
-        if str(book_id)[:4] == 'http':
-            book_id = book_id.split('?')[0].split('/')[-1]
-        try:
-            book_id = int(book_id)
-            export_audiobook(book_id)
-        except ValueError:
-            print("请输入有效的书籍ID")
+        elif inp == '8':
+            book_id = input("请输入书籍ID或链接：").strip()
+            if str(book_id)[:4] == 'http':
+                book_id = book_id.split('?')[0].split('/')[-1]
+            try:
+                book_id = int(book_id)
+                export_audiobook(book_id)
+            except ValueError:
+                print("请输入有效的书籍ID")
 
-    elif inp == '4':
-        print('请选择项目：1.正文段首占位符 2.章节下载间隔延迟 3.小说保存路径 4.小说保存方式 5.设置下载线程数 6.章节排序 7.指定章节下载 8.自动备份设置 9.设置api 10.下载速度预设')
-        inp2 = input()
-        if inp2 == '1':
-            tmp = input('请输入正文段首占位符(当前为"%s")(直接Enter不更改)：' % config['kgf'])
-            if tmp != '':
-                config['kgf'] = tmp
-            config['kg'] = int(input('请输入正文段首占位符数（当前为%d）：' % config['kg']))
+        elif inp == '4':
+            print('请选择项目：1.正文段首占位符 2.章节下载间隔延迟 3.小说保存路径 4.小说保存方式 5.设置下载线程数 6.章节排序 7.指定章节下载 8.自动备份设置 9.设置api 10.下载速度预设')
+            inp2 = input().strip()
+            if inp2 == '1':
+                tmp = input('请输入正文段首占位符(当前为"%s")(直接Enter不更改)：' % config['kgf'])
+                if tmp != '':
+                    config['kgf'] = tmp
+                config['kg'] = int(input('请输入正文段首占位符数（当前为%d）：' % config['kg']))
 
-        elif inp2 == '2':
-            print('由于延迟过小造成的后果请自行负责。\n请输入下载间隔随机延迟的')
-            config['delay'][0] = int(input('下限（当前为%d）（毫秒）：' % config['delay'][0]))
-            config['delay'][1] = int(input('上限（当前为%d）（毫秒）：' % config['delay'][1]))
+            elif inp2 == '2':
+                print('由于延迟过小造成的后果请自行负责。\n请输入下载间隔随机延迟的')
+                delay_min = int(input('下限（当前为%d）（毫秒）：' % config['delay'][0]))
+                delay_max = int(input('上限（当前为%d）（毫秒）：' % config['delay'][1]))
+                config['delay'] = [delay_min, delay_max]
 
-        elif inp2 == '3':
-            print('tip:设置为当前目录点取消')
-            time.sleep(1)
-            config['save_path'] = select_save_directory()
+            elif inp2 == '3':
+                print('tip:设置为当前目录点取消')
+                time.sleep(1)
+                config['save_path'] = select_save_directory()
 
-        elif inp2 == '4':
-            print('请选择：1.保存为单个 txt 2.分章保存 3.保存为 epub 4.保存为 HTML 网页格式 5.保存为 LaTeX')
-            inp3 = input()
-            if inp3 == '1':
-                config['save_mode'] = 1
-            elif inp3 == '2':
-                config['save_mode'] = 2
-            elif inp3 == '3':
-                config['save_mode'] = 3
-            elif inp3 == '4':
-                config['save_mode'] = 4
-            elif inp3 == '5':
-                config['save_mode'] = 5
+            elif inp2 == '4':
+                print('请选择：1.保存为单个 txt 2.分章保存 3.保存为 epub 4.保存为 HTML 网页格式 5.保存为 LaTeX')
+                inp3 = input().strip()
+                if inp3 in ('1', '2', '3', '4', '5'):
+                    config['save_mode'] = int(inp3)
+                else:
+                    print('请正确输入!')
+                    continue
+            elif inp2 == '5':
+                config['xc'] = int(input('请输入下载线程数：'))
+            elif inp2 == '6':
+                config['enable_chapter_numbering'] = input("是否开启章节排序功能？（1/2）：").lower() == '1'
+            elif inp2 == '7':
+                book_id = input("请输入书籍ID或链接：").strip()
+                try:
+                    if str(book_id)[:4] == 'http':
+                        book_id = book_id.split('?')[0].split('/')[-1]
+                    book_id = int(book_id)
+                    
+                    name, chapters, zt = down_zj(book_id)
+                    if name == 'err':
+                        print('找不到此书')
+                        continue
+                    
+                    print(f"\n《{name}》共有 {len(chapters)} 章")
+                    start = input("请输入起始章节（直接回车从头开始）：")
+                    end = input("请输入结束章节（直接回车到最后）：")
+                    
+                    start = int(start) if start.strip() else 1
+                    end = int(end) if end.strip() else len(chapters)
+                    
+                    if start < 1:
+                        start = 1
+                    if end > len(chapters):
+                        end = len(chapters)
+                    if start > end:
+                        print("起始章节不能大于结束章节！")
+                        continue
+                    
+                    filtered_chapters = {}
+                    for i, (chapter_title, chapter_id) in enumerate(chapters.items(), 1):
+                        if start <= i <= end:
+                            filtered_chapters[chapter_title] = chapter_id
+                    
+                    book2down.start_chapter = start
+                    book2down.end_chapter = end
+                    
+                    print(f"\n开始下载第 {start} 章到第 {end} 章...")
+                    orig_down_zj = down_zj
+                    try:
+                        down_zj = lambda x: [name, filtered_chapters.copy(), zt]
+                        status = book2down(book_id)
+                    finally:
+                        down_zj = orig_down_zj
+                    
+                    if status == 'err':
+                        print('下载失败')
+                    else:
+                        print('下载完成')
+                    
+                except ValueError:
+                    print("请输入有效的数字！")
+                    continue
+            elif inp2 == '8':
+                print(f"当前自动备份状态：{'开启' if config['auto_backup'] else '关闭'}")
+                config['auto_backup'] = input("是否开启自动备份功能？（1.开启/2.关闭）：") == '1'
+                if not config['auto_backup']:
+                    print("自动备份功能已关闭，您的设置和下载记录将不会自动备份")
+                else:
+                    print("自动备份功能已开启，程序将自动备份您的设置和下载记录")
+
+            elif inp2 == '9':
+                current_key = config['api_key']
+                if current_key:
+                    print(f"当前API密钥: {current_key[:4]}****{current_key[-4:]}")
+                else:
+                    print("未配置API密钥")
+                new_key = input("请输入新的API密钥(直接回车不修改): ")
+                if new_key:
+                    config['api_key'] = new_key
+                    print("API密钥已更新")
+
+            elif inp2 == '10':
+                print("\n━━━ 下载速度预设 ━━━")
+                print("1. 慢速 (安全稳定) - 线程:1, 延迟:100-300ms")
+                print("2. 中速 (推荐)     - 线程:3, 延迟:50-150ms")
+                print("3. 快速 (默认)     - 线程:5, 延迟:20-80ms")
+                print("4. 极速 (激进)     - 线程:10,延迟:10-40ms")
+                print("5. 查看当前配置")
+                print("━━━━━━━━━━━━━━━━━━")
+                choice = input("请选择: ").strip()
+                
+                speed_presets = {
+                    '1': {'xc': 1, 'delay': [100, 300], 'json_save_interval': 10, 'name': '慢速'},
+                    '2': {'xc': 3, 'delay': [50, 150], 'json_save_interval': 15, 'name': '中速'},
+                    '3': {'xc': 5, 'delay': [20, 80], 'json_save_interval': 20, 'name': '快速'},
+                    '4': {'xc': 10, 'delay': [10, 40], 'json_save_interval': 30, 'name': '极速'},
+                }
+                
+                if choice in speed_presets:
+                    preset = speed_presets[choice]
+                    config['xc'] = preset['xc']
+                    config['delay'] = preset['delay']
+                    config['json_save_interval'] = preset['json_save_interval']
+                    print(f"\n已设置为 {preset['name']} 模式！")
+                    print(f"   线程数: {preset['xc']}")
+                    print(f"   延迟: {preset['delay'][0]}-{preset['delay'][1]}ms")
+                    print(f"   保存间隔: 每{preset['json_save_interval']}章")
+                elif choice == '5':
+                    print(f"\n当前配置:")
+                    print(f"   线程数: {config.get('xc', 1)}")
+                    print(f"   延迟: {config.get('delay', [50, 150])[0]}-{config.get('delay', [50, 150])[1]}ms")
+                    print(f"   保存间隔: 每{config.get('json_save_interval', 20)}章")
+                else:
+                    print("输入无效，设置未更改")
+
             else:
                 print('请正确输入!')
                 continue
-        elif inp2 == '5':
-            config['xc'] = int(input('请输入下载线程数：'))
-        elif inp2 == '6':
-            config['enable_chapter_numbering'] = input("是否开启章节排序功能？（1/2）：").lower() == '1'
-        elif inp2 == '7':
-            book_id = input("请输入书籍ID或链接：")
-            try:
-                if str(book_id)[:4] == 'http':
-                    book_id = book_id.split('?')[0].split('/')[-1]
-                book_id = int(book_id)
-                
-                # 获取章节信息
-                name, chapters, zt = down_zj(book_id)
-                if name == 'err':
-                    print('找不到此书')
-                    continue
-                
-                print(f"\n《{name}》共有 {len(chapters)} 章")
-                start = input("请输入起始章节（直接回车从头开始）：")
-                end = input("请输入结束章节（直接回车到最后）：")
-                
-                # 处理输入
-                start = int(start) if start.strip() else 1
-                end = int(end) if end.strip() else len(chapters)
-                
-                if start < 1:
-                    start = 1
-                if end > len(chapters):
-                    end = len(chapters)
-                if start > end:
-                    print("起始章节不能大于结束章节！")
-                    continue
-                
-                # 过滤章节并直接使用
-                filtered_chapters = {}
-                for i, (chapter_title, chapter_id) in enumerate(chapters.items(), 1):
-                    if start <= i <= end:
-                        filtered_chapters[chapter_title] = chapter_id
-                
-                # 保存章节范围信息到book2down函数
-                book2down.start_chapter = start
-                book2down.end_chapter = end
-                
-                print(f"\n开始下载第 {start} 章到第 {end} 章...")
-                # 保存原始章节信息
-                original_chapters = down_zj(book_id)[1]
-                # 替换章节信息
-                down_zj = lambda x: (name, filtered_chapters, zt)
-                # 执行下载
-                status = book2down(book_id)
-                # 恢复原始函数
-                down_zj = lambda x: (name, original_chapters, zt)
-                
-                if status == 'err':
-                    print('下载失败')
-                else:
-                    print('下载完成')
-                
-            except ValueError:
-                print("请输入有效的数字！")
+            print('设置完成')
+
+        elif inp == '2':
+            tmp = search()
+            if tmp == 'b':
                 continue
-        elif inp2 == '8':
-            print(f"当前自动备份状态：{'开启' if config['auto_backup'] else '关闭'}")
-            config['auto_backup'] = input("是否开启自动备份功能？（1.开启/2.关闭）：") == '1'
-            if not config['auto_backup']:
-                print("自动备份功能已关闭，您的设置和下载记录将不会自动备份")
-            else:
-                print("自动备份功能已开启，程序将自动备份您的设置和下载记录")
+            if book2down(tmp) == 'err':
+                print('下载失败')
 
-        elif inp2 == '9':  # 在设置菜单中
-            current_key = config['api_key']
-            if current_key:
-                print(f"当前API密钥: {current_key[:4]}****{current_key[-4:]}")
-            else:
-                print("未配置API密钥")
-            new_key = input("请输入新的API密钥(直接回车不修改): ")
-            if new_key:
-                config['api_key'] = new_key
-                print("API密钥已更新")
+        elif inp == '3':
+            urls_path = os.path.join(script_dir, 'urls.txt')
+            if not os.path.exists(urls_path):
+                print(f"未找到'{urls_path}'，将为您创建一个新的文件。")
+                with open(urls_path, 'w', encoding='UTF-8') as file:
+                    file.write("# 请输入小说链接或书籍ID，一行一个\n")
+            print(f"'{urls_path}' 已就绪。请在文件中输入小说链接或书籍ID，一行一个。")
 
-
-        elif inp2 == '10':
-            print("\n━━━ 下载速度预设 ━━━")
-            print("1. 慢速 (安全稳定) - 线程:1, 延迟:100-300ms")
-            print("2. 中速 (推荐)     - 线程:3, 延迟:50-150ms")
-            print("3. 快速 (默认)     - 线程:5, 延迟:20-80ms")
-            print("4. 极速 (激进)     - 线程:10,延迟:10-40ms")
-            print("5. 查看当前配置")
-            print("━━━━━━━━━━━━━━━━━━")
-            choice = input("请选择: ")
-            
-            speed_presets = {
-                '1': {'xc': 1, 'delay': [100, 300], 'json_save_interval': 10, 'name': '慢速'},
-                '2': {'xc': 3, 'delay': [50, 150], 'json_save_interval': 15, 'name': '中速'},
-                '3': {'xc': 5, 'delay': [20, 80], 'json_save_interval': 20, 'name': '快速'},
-                '4': {'xc': 10, 'delay': [10, 40], 'json_save_interval': 30, 'name': '极速'},
-            }
-            
-            if choice in speed_presets:
-                preset = speed_presets[choice]
-                config['xc'] = preset['xc']
-                config['delay'] = preset['delay']
-                config['json_save_interval'] = preset['json_save_interval']
-                print(f"\n已设置为 {preset['name']} 模式！")
-                print(f"   线程数: {preset['xc']}")
-                print(f"   延迟: {preset['delay'][0]}-{preset['delay'][1]}ms")
-                print(f"   保存间隔: 每{preset['json_save_interval']}章")
-            elif choice == '5':
-                print(f"\n当前配置:")
-                print(f"   线程数: {config.get('xc', 1)}")
-                print(f"   延迟: {config.get('delay', [50, 150])[0]}-{config.get('delay', [50, 150])[1]}ms")
-                print(f"   保存间隔: 每{config.get('json_save_interval', 20)}章")
-            else:
-                print("输入无效，设置未更改")
-
-        else:
-            print('请正确输入!')
-            continue
-        print('设置完成')
-
-
-
-    elif inp == '2':
-        tmp = search()
-        if tmp == 'b':
-            continue
-        if book2down(tmp) == 'err':
-            print('下载失败')
-
-    elif inp == '3':
-        urls_path = 'urls.txt'
-        if not os.path.exists(urls_path):
-            print(f"未到'{urls_path}'，将为您创建一个新的文件。")
-            with open(urls_path, 'w', encoding='UTF-8') as file:
-                file.write("# 请输入小说链接，一行一个\n")
-        print(f"'{urls_path}' 已存在。请在文件中输入说链接，一行一个。")
-
-        root = Tk()
-        root.withdraw()
-        root.update()
-        if platform.system() == "Windows":
-            os.startfile(urls_path)
-        elif platform.system() == "Darwin":
-            os.system(f"open -a TextEdit {urls_path}")
-        else:
-            os.system(f"xdg-open {urls_path}")
-        print("输入完成后请保存并关闭文件，然后按 Enter 键继续...")
-        input()
-        try:
-            with open(urls_path, 'r', encoding='UTF-8') as file:
-                content = file.read()
-                urls = content.replace(' ', '').split('\n')
-            for url in urls:
-                if url[0] != '#':
+            try:
+                if platform.system() == "Windows":
+                    os.startfile(urls_path)
+                elif platform.system() == "Darwin":
+                    os.system(f"open -a TextEdit {urls_path}")
+                else:
+                    os.system(f"xdg-open {urls_path}")
+            except Exception:
+                print(f"请手动编辑文件：{urls_path}")
+            print("输入完成后请保存并关闭文件，然后按 Enter 键继续...")
+            input()
+            try:
+                with open(urls_path, 'r', encoding='UTF-8') as file:
+                    lines = file.readlines()
+                for line in lines:
+                    url = line.strip()
+                    if not url or url.startswith('#'):
+                        continue
                     print(f'开始下载链接: {url}')
                     try:
                         status = book2down(url)
@@ -2265,41 +2479,58 @@ while True:
                             print(f'链接: {url} 下载完成。')
                     except Exception as e:
                         print(f'处理链接 {url} 时出现错误：{e}')
-        except Exception as e:
-            print(f'读取 urls.txt 文件时出现错误：{e}')
+            except Exception as e:
+                print(f'读取 urls.txt 文件时出现错误：{e}')
 
-    elif inp == '6':
-        with open(record_path, 'r', encoding='UTF-8') as f:
-            records = json.load(f)
-        with open(os.path.join(script_dir, 'list.txt'), 'w', encoding='UTF-8') as list_file:
-            for index, book_id in enumerate(records):
-                name, zj, zt = down_zj(book_id)
-                if name == 'err':
-                    continue
-                author_name = None
-                url = f'https://fanqienovel.com/page/{book_id}'
-                response = req.get(url)
-                soup = BeautifulSoup(response.text, 'html.parser')
-                script_tag = soup.find('script', type="application/ld+json")
-                if script_tag:
-                    json_data = script_tag.string
-                    data = json.loads(json_data)
-                    if 'author' in data:
-                        author_name = data['author'][0]['name']
-                status = zt[0]
-                chapter_count = len(zj)
-                list_file.write(f'{index + 1}.{name}；作者：{author_name or "未知作者"}；{status}；共{chapter_count}章\n')
+        elif inp == '6':
+            if not os.path.exists(record_path):
+                print('暂无下载记录，无法生成清单')
+                continue
+            with open(record_path, 'r', encoding='UTF-8') as f:
+                records = json.load(f)
+            list_path = os.path.join(script_dir, 'list.txt')
+            with open(list_path, 'w', encoding='UTF-8') as list_file:
+                for index, book_id in enumerate(records):
+                    name, chapters_map, zt = down_zj(book_id)
+                    if name == 'err':
+                        continue
+                    author_name = None
+                    try:
+                        url = f'https://fanqienovel.com/page/{book_id}'
+                        response = req.get(url, headers=headers, timeout=config.get('timeout', 15))
+                        soup = BeautifulSoup(response.text, 'html.parser')
+                        author_div = soup.find('div', class_='author-name')
+                        if author_div:
+                            author_span = author_div.find('span', class_='author-name-text')
+                            if author_span:
+                                author_name = author_span.text.strip()
+                        if not author_name:
+                            script_tag = soup.find('script', type="application/ld+json")
+                            if script_tag and script_tag.string:
+                                data = json.loads(script_tag.string)
+                                if 'author' in data and data['author']:
+                                    author_name = data['author'][0].get('name')
+                    except Exception:
+                        pass
+                    status = zt[0] if zt else '未知'
+                    chapter_count = len(chapters_map)
+                    list_file.write(f'{index + 1}.{name}；作者：{author_name or "未知作者"}；{status}；共{chapter_count}章\n')
+            print(f'下载清单已生成：{list_path}')
 
-    elif inp == '5':
-        perform_backup()
-        print('备份完成')
+        elif inp == '5':
+            perform_backup()
+            print('备份完成')
 
-    elif inp == '7':
-        break
+        elif inp == '7':
+            break
 
-    elif inp == '10':
-        share_multiple_books()
+        elif inp == '10':
+            share_multiple_books()
 
-    else:
-        if book2down(inp) == 'err':
-            print('请输入有效的选项或书籍ID。')
+        else:
+            if book2down(inp) == 'err':
+                print('请输入有效的选项或书籍ID。')
+
+
+if __name__ == '__main__':
+    run_cli()

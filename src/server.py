@@ -21,6 +21,7 @@ import concurrent.futures
 from tqdm import tqdm
 import traceback
 from functools import lru_cache
+from html import escape as html_escape
 import random
 
 # Configure logging
@@ -109,8 +110,8 @@ class NovelDownloaderWrapper(NovelDownloader):
             os.makedirs(os.path.dirname(json_path), exist_ok=True)
             os.makedirs(os.path.dirname(txt_path), exist_ok=True)
 
-            # 下载章节内容
-            chapter_list = sorted(chapters.items(), key=lambda x: int(re.search(r'\d+', x[0]).group() if re.search(r'\d+', x[0]) else '0'))
+            # 按目录原始顺序下载章节内容
+            chapter_list = list(chapters.items())
             total_chapters = len(chapter_list)
             completed_chapters = 0
             novel_content = {}
@@ -383,8 +384,10 @@ def handle_errors(f):
             return jsonify({'error': str(e)}), 500
     return wrapper
 
-def sort_chapters(chapters):
+def sort_chapters(chapters, novel_id=None):
     """Sort chapters in correct order"""
+    if not novel_id:
+        return chapters
     # 获取原始章节表
     name, original_chapters, _ = downloader._get_chapter_list(novel_id)
     if name == 'err':
@@ -440,8 +443,9 @@ def download_novel(novel_id):
         os.makedirs(os.path.dirname(json_path), exist_ok=True)
         os.makedirs(DOWNLOADS_DIR, exist_ok=True)
         
-        # 下载小说
-        chapter_list = sorted(chapters.items(), key=lambda x: int(re.search(r'\d+', x[0]).group() if re.search(r'\d+', x[0]) else '0'))
+        # 按目录原始顺序下载小说
+        original_chapter_list = list(chapters.items())
+        chapter_list = list(original_chapter_list)
         total_chapters = len(chapter_list)
         completed_chapters = 0
         novel_content = {}
@@ -459,16 +463,14 @@ def download_novel(novel_id):
                             chapter_id,
                             {}
                         ): (title, chapter_id, i) for i, (title, chapter_id) in enumerate(chapter_list)
-                        if title not in novel_content  # 只下载未成功的章节
+                        if title.strip() not in novel_content  # 只下载未成功的章节
                     }
 
-                    results = [None] * total_chapters
                     for future in concurrent.futures.as_completed(future_to_chapter):
                         title, chapter_id, index = future_to_chapter[future]
                         try:
                             content = future.result()
                             if content:
-                                results[index] = (title, content)
                                 novel_content[title.strip()] = content
                             else:
                                 failed_chapters.append((title, chapter_id))
@@ -481,7 +483,7 @@ def download_novel(novel_id):
                         socketio.emit('progress', {
                             'current': completed_chapters,
                             'total': total_chapters,
-                            'percentage': round((completed_chapters / total_chapters * 100), 2),
+                            'percentage': round((completed_chapters / total_chapters * 100), 2) if total_chapters else 100,
                             'chapter': title
                         })
 
@@ -505,21 +507,26 @@ def download_novel(novel_id):
             # 在重试前添加延迟
             time.sleep(2)
 
+        # 按原始目录顺序汇总所有成功章节（避免重试时丢失首轮已成功章节）
+        ordered_results = [
+            (title, novel_content.get(title.strip()))
+            for title, _ in original_chapter_list
+            if novel_content.get(title.strip())
+        ]
+
         # 根据保存模式保存文件
         if config.save_mode == SaveMode.SINGLE_TXT:
             with open(output_path, 'w', encoding='UTF-8') as f:
                 f.write(f"《{name}》\n\n")
-                for title, content in results:
-                    if title and content:
-                        f.write(f"\n{title}\n\n{content}\n")
+                for title, content in ordered_results:
+                    f.write(f"\n{title}\n\n{content}\n")
             logger.info(f"Successfully saved TXT file to: {output_path}")
             
         elif config.save_mode == SaveMode.SPLIT_TXT:
-            for title, content in results:
-                if title and content:
-                    chapter_file = os.path.join(output_dir, f'{title}.txt')
-                    with open(chapter_file, 'w', encoding='UTF-8') as f:
-                        f.write(f"{title}\n\n{content}")
+            for title, content in ordered_results:
+                chapter_file = os.path.join(output_dir, f'{_sanitize_filename(title)}.txt')
+                with open(chapter_file, 'w', encoding='UTF-8') as f:
+                    f.write(f"{title}\n\n{content}")
             logger.info(f"Successfully saved split TXT files to: {output_dir}")
             
         elif config.save_mode == SaveMode.EPUB:
@@ -552,26 +559,24 @@ def download_novel(novel_id):
             nav_css = epub.EpubItem(uid="style_nav", file_name="style/nav.css", media_type="text/css", content=style)
             book.add_item(nav_css)
             
-            chapters = []
-            for i, (title, content) in enumerate(results):
-                if title and content:
-                    # 处理内容的换行和段落
-                    paragraphs = content.split('\n')
-                    formatted_content = '\n'.join([f'<p>{p}</p>' for p in paragraphs if p.strip()])
-                    
-                    chapter = epub.EpubHtml(title=title, file_name=f'chap_{i+1}.xhtml', lang='zh')
-                    chapter.content = f'<h1>{title}</h1>\n{formatted_content}'
-                    chapter.add_item(nav_css)
-                    book.add_item(chapter)
-                    chapters.append(chapter)
+            epub_chapters = []
+            for i, (title, content) in enumerate(ordered_results):
+                paragraphs = content.split('\n')
+                formatted_content = '\n'.join([f'<p>{html_escape(p.strip())}</p>' for p in paragraphs if p.strip()])
+                
+                chapter = epub.EpubHtml(title=title, file_name=f'chap_{i+1}.xhtml', lang='zh')
+                chapter.content = f'<h1>{html_escape(title)}</h1>\n{formatted_content}'
+                chapter.add_item(nav_css)
+                book.add_item(chapter)
+                epub_chapters.append(chapter)
 
             # 添加目录
-            book.toc = [(epub.Section(name), chapters)]
+            book.toc = [(epub.Section(name), epub_chapters)]
             book.add_item(epub.EpubNcx())
             book.add_item(epub.EpubNav())
             
             # 设置阅读顺序
-            book.spine = ['nav'] + chapters
+            book.spine = ['nav'] + epub_chapters
             
             # 保存EPUB文件
             epub.write_epub(output_path, book, {})
@@ -584,8 +589,8 @@ def download_novel(novel_id):
                     'novel_id': novel_id,
                     'name': name,
                     'download_time': time.strftime('%Y-%m-%d %H:%M:%S'),
-                    'total_chapters': total_chapters,
-                    'completed_chapters': len([r for r in results if r is not None])
+                    'total_chapters': len(original_chapter_list),
+                    'completed_chapters': len(ordered_results)
                 },
                 'chapters': novel_content
             }
@@ -873,38 +878,11 @@ def get_chapters(novel_id):
         if name == 'err':
             raise Exception('Novel not found')
             
-        # 将章节信息转换为列表格式并排序
-        chapter_list = []
-        for title, chapter_id in chapters.items():
-            try:
-                # 提取章节号，支持多种格式
-                match = re.search(r'(?:第|^)(\d+)(?:章|节|集|卷|部|篇|回|话)', title)
-                if match:
-                    chapter_num = int(match.group(1))
-                else:
-                    # 尝试直接提取数字
-                    numbers = re.findall(r'\d+', title)
-                    chapter_num = int(numbers[0]) if numbers else float('inf')
-            except:
-                chapter_num = float('inf')
-                
-            chapter_list.append({
-                'title': title,
-                'id': chapter_id,
-                'chapter_num': chapter_num,
-                'original_index': len(chapter_list)
-            })
-        
-        # 首先按章节号排序
-        chapter_list.sort(key=lambda x: x['chapter_num'])
-        
-        # 对于章节号相同的情况，按原始顺序排序
-        chapter_list.sort(key=lambda x: (x['chapter_num'], x['original_index']))
-        
-        # 移除辅助字段
-        for chapter in chapter_list:
-            del chapter['original_index']
-            del chapter['chapter_num']
+        # 保留番茄目录原始章节顺序
+        chapter_list = [
+            {'title': title, 'id': chapter_id}
+            for title, chapter_id in chapters.items()
+        ]
         
         return jsonify({
             'name': name,
@@ -1004,10 +982,9 @@ def sort_chapter_list(chapter_list):
 
 def check_chapter_content(content: str) -> bool:
     """检查章节内容是否完整有效"""
-    if not content:
+    if not content or not isinstance(content, str) or not content.strip():
         return False
-    # 检查内容是否太短（可能是下载失败）
-    if len(content) < 100:  # 假设正常章节至少有100个字符
+    if content.startswith('__FAILED__'):
         return False
     # 检查是否包含常见的错误标记
     error_markers = ['下载失败', '获取失败', '请求失败', '访问太频繁']
